@@ -1,0 +1,38 @@
+{
+  "name": "saucedemo-e2e-automation",
+  "version": "1.0.0",
+  "private": true,
+  "description": "End-to-end purchase flow automation for SauceDemo (Playwright + Page Object Model) with order-summary PDF generation and PDF content validation.",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "playwright test",
+    "test:purchase": "playwright test tests/purchase-flow.spec.js",
+    "test:defects": "playwright test tests/known-defects.spec.js",
+    "test:unit": "playwright test tests/pdf-validator.spec.js",
+    "test:headed": "playwright test --headed",
+    "test:debug": "playwright test --debug",
+    "demo:failure": "node scripts/run-failure-demo.js",
+    "report": "playwright show-report playwright-report",
+    "clean": "node scripts/clean-artifacts.js"
+  },
+  "keywords": [
+    "playwright",
+    "page-object-model",
+    "saucedemo",
+    "e2e",
+    "pdf-validation"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "@types/node": "^22.10.2",
+    "dotenv": "^16.4.7"
+  },
+  "dependencies": {
+    "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.15.2"
+  }
+}

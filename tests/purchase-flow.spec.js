@@ -1,0 +1,254 @@
+'use strict';
+
+const path = require('path');
+const { test, expect } = require('../fixtures/test-fixtures');
+const { SORT_OPTIONS } = require('../pages/InventoryPage');
+const { users, customer, businessRules, expectedText, paths } = require('../utils/testData');
+const { formatCents } = require('../utils/money');
+const { generateOrderSummaryPdf } = require('../utils/pdfGenerator');
+const {
+  assertOrderPdfMatches,
+  formatChecks,
+  readPdf,
+  extractLineItems,
+  findAmountForLabel,
+} = require('../utils/pdfValidator');
+
+/**
+ * End-to-end purchase flow on SauceDemo.
+ *
+ * The test reads as the business journey; implementation lives in page objects
+ * and utilities. Each test.step is one business step, so the HTML report doubles
+ * as a readable execution narrative.
+ */
+test.describe('SauceDemo end-to-end purchase flow', () => {
+  test('completes a purchase of the cheapest and most expensive products and validates the order PDF', async ({
+    loginPage,
+    inventoryPage,
+    cartPage,
+    checkoutPage,
+    confirmationPage,
+  }, testInfo) => {
+    let cheapest;
+    let mostExpensive;
+    let order;
+    let applicationPdfPath;
+    let frameworkPdfPath;
+
+    await test.step('1. Log in with valid credentials', async () => {
+      await loginPage.open();
+      await loginPage.login(users.standard.username, users.standard.password);
+    });
+
+    await test.step('2. Verify the inventory page is displayed', async () => {
+      await inventoryPage.expectLoaded();
+      await inventoryPage.expectSortControlAvailable();
+      // Without a known-empty starting cart, the count assertion in step 5 would
+      // be meaningless.
+      await inventoryPage.expectCartCount(0);
+    });
+
+    await test.step('3. Sort products by price (low to high)', async () => {
+      await inventoryPage.sortBy(SORT_OPTIONS.PRICE_LOW_TO_HIGH);
+
+      const sortedProducts = await inventoryPage.getProducts();
+      inventoryPage.assertSortedByPriceAscending(sortedProducts);
+
+      testInfo.annotations.push({
+        type: 'sorted-products',
+        description: sortedProducts.map((p) => `${p.name} = ${formatCents(p.priceCents)}`).join(' | '),
+      });
+    });
+
+    await test.step('4. Determine the cheapest and most expensive products and add them to the cart', async () => {
+      const sortedProducts = await inventoryPage.getProducts();
+      ({ cheapest, mostExpensive } = inventoryPage.selectCheapestAndMostExpensive(sortedProducts));
+
+      testInfo.annotations.push({
+        type: 'selected-products',
+        description:
+          `cheapest = ${cheapest.name} (${formatCents(cheapest.priceCents)}), ` +
+          `most expensive = ${mostExpensive.name} (${formatCents(mostExpensive.priceCents)})`,
+      });
+
+      await inventoryPage.addProductsToCart([cheapest.name, mostExpensive.name]);
+    });
+
+    await test.step('5. Verify the cart count', async () => {
+      await inventoryPage.expectCartCount(businessRules.expectedCartCount);
+      expect(await inventoryPage.getCartCount(), 'Cart should hold exactly two products').toBe(
+        businessRules.expectedCartCount,
+      );
+    });
+
+    await test.step('6. Verify the cart contains the expected products at the expected prices', async () => {
+      await inventoryPage.openCart();
+      await cartPage.expectLoaded();
+      await cartPage.expectCartCount(businessRules.expectedCartCount);
+      await cartPage.expectCartContains([cheapest, mostExpensive]);
+    });
+
+    await test.step('7. Complete the checkout information step', async () => {
+      await cartPage.proceedToCheckout();
+      await checkoutPage.expectInformationStepLoaded();
+      await checkoutPage.fillCustomerInformation(customer);
+      await checkoutPage.continueToOverview();
+    });
+
+    await test.step('8. Verify the order overview and capture the order', async () => {
+      await checkoutPage.expectOverviewStepLoaded();
+
+      // Captured before finishing: SauceDemo discards line items and totals once
+      // the order is submitted.
+      order = await checkoutPage.captureOrderSummary(customer);
+      checkoutPage.assertOrderTotals(order, [cheapest, mostExpensive]);
+
+      testInfo.annotations.push({
+        type: 'captured-order',
+        description:
+          `items = ${order.items.map((i) => `${i.name} ${formatCents(i.priceCents)}`).join(' + ')}; ` +
+          `item total = ${formatCents(order.subtotalCents)}; tax = ${formatCents(order.taxCents)}; ` +
+          `total = ${formatCents(order.totalCents)}`,
+      });
+    });
+
+    await test.step('9. Finish the order and verify the confirmation page', async () => {
+      await checkoutPage.finishOrder();
+      await confirmationPage.expectOrderConfirmed();
+      await expect(
+        confirmationPage.completeHeader,
+        'Order confirmation message must be present',
+      ).toHaveText(expectedText.orderConfirmationHeader);
+    });
+
+    await test.step('10. Download the order-summary PDF generated by the application', async () => {
+      await confirmationPage.expectPdfGenerationAvailable();
+
+      const download = await confirmationPage.downloadOrderPdf(
+        `app-order-receipt-${testInfo.retry > 0 ? `retry${testInfo.retry}-` : ''}${Date.now()}.pdf`,
+      );
+
+      expect(
+        download.suggestedFileName,
+        'SauceDemo should propose its own order receipt file name',
+      ).toMatch(/^swag-labs-order-.*\.pdf$/i);
+      expect(download.sizeBytes, 'Downloaded PDF must not be empty').toBeGreaterThan(0);
+
+      await testInfo.attach('application-generated-order-receipt', {
+        path: download.filePath,
+        contentType: 'application/pdf',
+      });
+
+      applicationPdfPath = download.filePath;
+    });
+
+    await test.step('11. Validate the contents of the application-generated PDF', async () => {
+      const { pdf, checks } = await assertOrderPdfMatches(applicationPdfPath, order, {
+        sourceLabel: 'application-generated order receipt',
+      });
+
+      await testInfo.attach('application-pdf-extracted-text', {
+        body: pdf.text,
+        contentType: 'text/plain',
+      });
+      await testInfo.attach('application-pdf-validation-report', {
+        body: formatChecks(checks),
+        contentType: 'text/plain',
+      });
+
+      expect(checks.length, 'The PDF validation must run a meaningful number of checks').toBeGreaterThan(10);
+      expect(pdf.pageCount, 'The order receipt should be a single page').toBe(1);
+    });
+
+    await test.step('12. Generate and validate the framework order-summary PDF', async () => {
+      const generated = await generateOrderSummaryPdf(order, {
+        filePath: path.join(
+          paths.generatedPdfs,
+          `framework-order-summary-${testInfo.retry > 0 ? `retry${testInfo.retry}-` : ''}${Date.now()}.pdf`,
+        ),
+      });
+      frameworkPdfPath = generated.filePath;
+
+      const { pdf, checks } = await assertOrderPdfMatches(generated.filePath, order, {
+        expectedOrderReference: generated.orderReference,
+        sourceLabel: 'framework-generated order summary',
+      });
+
+      await testInfo.attach('framework-generated-order-summary', {
+        path: generated.filePath,
+        contentType: 'application/pdf',
+      });
+      await testInfo.attach('framework-pdf-extracted-text', {
+        body: pdf.text,
+        contentType: 'text/plain',
+      });
+      await testInfo.attach('framework-pdf-validation-report', {
+        body: formatChecks(checks),
+        contentType: 'text/plain',
+      });
+    });
+
+    await test.step('13. Reconcile the application PDF against the framework PDF', async () => {
+      // A document-to-document comparison: both files are re-read and compared
+      // against each other, rather than each being re-checked against the order.
+      const [applicationPdf, frameworkPdf] = await Promise.all([
+        readPdf(applicationPdfPath),
+        readPdf(frameworkPdfPath),
+      ]);
+
+      const applicationItems = extractLineItems(applicationPdf.lines);
+      const frameworkItems = extractLineItems(frameworkPdf.lines);
+
+      expect(
+        frameworkItems.length,
+        'Both documents should list the same number of line items',
+      ).toBe(applicationItems.length);
+
+      for (const applicationItem of applicationItems) {
+        const frameworkItem = frameworkItems.find(
+          (candidate) => candidate.name.replace(/\s+/g, '').toLowerCase() ===
+            applicationItem.name.replace(/\s+/g, '').toLowerCase(),
+        );
+        expect(
+          frameworkItem,
+          `Framework PDF should list "${applicationItem.name}" from the application receipt`,
+        ).toBeDefined();
+        expect(
+          frameworkItem.priceCents,
+          `Both documents should price "${applicationItem.name}" identically`,
+        ).toBe(applicationItem.priceCents);
+      }
+
+      for (const [label, pattern] of [
+        ['item total', /^item\s*total\b/i],
+        ['tax', /^tax\b/i],
+        ['total', /^total\b/i],
+      ]) {
+        const fromApplication = findAmountForLabel(applicationPdf.lines, pattern);
+        const fromFramework = findAmountForLabel(frameworkPdf.lines, pattern);
+
+        expect(fromApplication, `Application receipt should state a ${label}`).not.toBeNull();
+        expect(fromFramework, `Framework PDF should state a ${label}`).not.toBeNull();
+        expect(
+          fromFramework.cents,
+          `The two documents disagree on ${label}: application ${formatCents(fromApplication.cents)} ` +
+            `vs framework ${formatCents(fromFramework.cents)}`,
+        ).toBe(fromApplication.cents);
+      }
+    });
+  });
+
+  test('rejects a locked out user and never reaches the inventory page', async ({ loginPage, page }) => {
+    await test.step('Attempt to log in with a locked out account', async () => {
+      await loginPage.open();
+      await loginPage.login(users.lockedOut.username, users.lockedOut.password);
+    });
+
+    await test.step('Verify the login was refused', async () => {
+      await loginPage.expectLoginError(expectedText.lockedOutError);
+      await expect(page, 'A rejected login must not reach the inventory page').not.toHaveURL(
+        /inventory\.html/,
+      );
+    });
+  });
+});
